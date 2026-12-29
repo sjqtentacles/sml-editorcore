@@ -188,21 +188,40 @@ struct
        InsertEdit of {pos : int, text : string}
      | DeleteEdit of {pos : int, len : int, text : string}
 
+  (* Cursor offset and mark offsets as they were just before an edit. An
+     edit cannot be inverted for marks inside a deleted range, so `stateUndo`
+     needs them. *)
+  type saved = {pos : int, marks : (string * int) list}
+
+  (* Edits recorded with the public `push` carry no saved state. *)
+  type entry = {edit : edit, saved : saved option}
+
   datatype history =
-      History of {past : edit list, future : edit list}
+      History of {past : entry list, future : entry list}
 
   val emptyHistory = History {past = [], future = []}
 
-  fun push (History {past, future = _}, e) =
+  fun pushEntry (History {past, future = _}, e : entry) =
       History {past = e :: past, future = []}
+
+  fun push (h, e) = pushEntry (h, {edit = e, saved = NONE})
 
   fun undo (History {past = [], ...}) = NONE
     | undo (History {past = e :: rest, future}) =
-      SOME (e, History {past = rest, future = e :: future})
+      SOME (#edit e, History {past = rest, future = e :: future})
 
   fun redo (History {past, future = []}) = NONE
     | redo (History {past, future = e :: rest}) =
-      SOME (e, History {past = e :: past, future = rest})
+      SOME (#edit e, History {past = e :: past, future = rest})
+
+  (* Saved state of the edit that `undo` would return. *)
+  fun lastSaved (History {past = {saved, ...} :: _, ...}) = saved
+    | lastSaved _ = NONE
+
+  (* Replace the saved state of the most recent edit. *)
+  fun setLastSaved (History {past = {edit, ...} :: rest, future}, s) =
+      History {past = {edit = edit, saved = SOME s} :: rest, future = future}
+    | setLastSaved (h, _) = h
 
   (* ======================================================================
    * Cursor
@@ -221,12 +240,60 @@ struct
       else if p > bufLen then bufLen
       else p
 
+  (* Length in bytes of the well-formed UTF-8 sequence starting at offset i,
+     or 0 if there is none (stray, truncated, overlong, surrogate or
+     out-of-range). *)
+  fun utf8Len (text, i) =
+      let
+        fun within (k, lo, hi) =
+            i + k < String.size text
+            andalso let val c = Char.ord (String.sub (text, i + k))
+                    in c >= lo andalso c <= hi end
+        fun cont k = within (k, 0x80, 0xBF)
+        val b0 = Char.ord (String.sub (text, i))
+      in
+        if b0 < 0x80 then 1
+        else if b0 < 0xC2 then 0
+        else if b0 < 0xE0 then (if cont 1 then 2 else 0)
+        else if b0 < 0xF0 then
+          (if within (1, if b0 = 0xE0 then 0xA0 else 0x80,
+                         if b0 = 0xED then 0x9F else 0xBF)
+              andalso cont 2 then 3 else 0)
+        else if b0 < 0xF5 then
+          (if within (1, if b0 = 0xF0 then 0x90 else 0x80,
+                         if b0 = 0xF4 then 0x8F else 0xBF)
+              andalso cont 2 andalso cont 3 then 4 else 0)
+        else 0
+      end
+
+  (* Grapheme clusters of `text`. `Unicode.graphemes` rejects malformed
+     UTF-8, which a buffer may hold (edits take any byte offset), so segment
+     each well-formed run and make every invalid byte a cluster of its own. *)
+  fun clusters text =
+      let
+        val n = String.size text
+        fun flush (from, i, acc) =
+            if i > from
+            then Unicode.graphemes (String.substring (text, from, i - from)) :: acc
+            else acc
+        fun walk (from, i, acc) =
+            if i >= n then List.concat (List.rev (flush (from, i, acc)))
+            else
+              case utf8Len (text, i) of
+                  0 => walk (i + 1, i + 1,
+                             [String.substring (text, i, 1)]
+                             :: flush (from, i, acc))
+                | k => walk (from, i + k, acc)
+      in
+        walk (0, 0, [])
+      end
+
   (* Grapheme boundaries on the whole buffer text. Returns a sorted list
      of byte offsets at which a grapheme starts (plus the final length). *)
   fun graphemeBreaks b =
       let
         val text = toString b
-        val gs = Unicode.graphemes text
+        val gs = clusters text
         fun walk ([], _) = []
           | walk (g :: rest, acc) =
               acc :: walk (rest, acc + String.size g)
@@ -289,9 +356,11 @@ struct
         else {pos = ceilBreak (breaks, p, total)}
       end
 
-  (* Line helpers. Lines are delimited by #"\n". Returns (lineStart, lineEnd)
-     for the line containing position p, where lineEnd is the position of the
-     newline (or total if the last line has no trailing newline). *)
+  (* Line helpers. Lines are delimited by #"\n" or by #"\r" #"\n", which is
+     a single grapheme. Returns (lineStart, lineEnd, nextStart) for the line
+     containing position p, where lineEnd is the position of the terminator
+     (or total if the last line has none) and nextStart is the start of the
+     following line, if there is one. *)
   fun lineBounds (text, p) =
       let
         val total = String.size text
@@ -305,16 +374,21 @@ struct
             if i >= total then total
             else if String.sub (text, i) = #"\n" then i
             else scanFwd (i + 1)
-        val lineEnd = scanFwd p
+        val newline = scanFwd p
+        val lineEnd =
+            if newline < total andalso newline > lineStart
+               andalso String.sub (text, newline - 1) = #"\r"
+            then newline - 1 else newline
       in
-        (lineStart, lineEnd)
+        (lineStart, lineEnd,
+         if newline < total then SOME (newline + 1) else NONE)
       end
 
   fun moveToLineStart b c =
       let
         val text = toString b
         val {pos} = c
-        val (start, _) = lineBounds (text, pos)
+        val (start, _, _) = lineBounds (text, pos)
       in
         {pos = start}
       end
@@ -323,7 +397,7 @@ struct
       let
         val text = toString b
         val {pos} = c
-        val (_, endPos) = lineBounds (text, pos)
+        val (_, endPos, _) = lineBounds (text, pos)
       in
         {pos = endPos}
       end
@@ -355,15 +429,15 @@ struct
         val text = toString b
         val {pos} = c
         val (breaks, total) = graphemeBreaks b
-        val (lineStart, lineEnd) = lineBounds (text, pos)
-        val col = graphemeColumn (breaks, lineStart, pos)
+        val (lineStart, lineEnd, _) = lineBounds (text, pos)
+        val col = graphemeColumn (breaks, lineStart, Int.min (pos, lineEnd))
       in
         if lineStart = 0 then
           {pos = 0}
         else
           let
             val prevEnd = lineStart - 1   (* position of the newline char *)
-            val (prevStart, prevLineEnd) = lineBounds (text, prevEnd)
+            val (prevStart, prevLineEnd, _) = lineBounds (text, prevEnd)
             val newPos = columnToPos (breaks, prevStart, prevLineEnd, col)
           in
             {pos = newPos}
@@ -375,15 +449,14 @@ struct
         val text = toString b
         val {pos} = c
         val (breaks, total) = graphemeBreaks b
-        val (lineStart, lineEnd) = lineBounds (text, pos)
-        val col = graphemeColumn (breaks, lineStart, pos)
+        val (lineStart, lineEnd, next) = lineBounds (text, pos)
+        val col = graphemeColumn (breaks, lineStart, Int.min (pos, lineEnd))
       in
-        if lineEnd >= total then
-          {pos = total}
-        else
+        case next of
+          NONE => {pos = total}
+        | SOME nextStart =>
           let
-            val nextStart = lineEnd + 1
-            val (nextLineStart, nextLineEnd) = lineBounds (text, nextStart)
+            val (nextLineStart, nextLineEnd, _) = lineBounds (text, nextStart)
             val newPos = columnToPos (breaks, nextLineStart, nextLineEnd, col)
           in
             {pos = newPos}
@@ -409,20 +482,19 @@ struct
   fun removeMark (Marks ms, name) =
       Marks (List.filter (fn (n, _) => n <> name) ms)
 
-  fun adjustForInsert (Marks ms, pos, len) =
-      Marks (List.map (fn (n, p) =>
-                        (n, if p >= pos then p + len else p)) ms)
+  (* Where an insertion / a deletion moves a single offset p. *)
+  fun shiftInsert (pos, len) p = if p >= pos then p + len else p
 
-  fun adjustForDelete (Marks ms, pos, delLen) =
-      let
-        val delEnd = pos + delLen
-        fun adj p =
-            if p <= pos then p
-            else if p >= delEnd then p - delLen
-            else pos
-      in
-        Marks (List.map (fn (n, p) => (n, adj p)) ms)
-      end
+  fun shiftDelete (pos, delLen) p =
+      if p <= pos then p
+      else if p >= pos + delLen then p - delLen
+      else pos
+
+  fun mapMarks f (Marks ms) = Marks (List.map (fn (n, p) => (n, f p)) ms)
+
+  fun adjustForInsert (m, pos, len) = mapMarks (shiftInsert (pos, len)) m
+
+  fun adjustForDelete (m, pos, delLen) = mapMarks (shiftDelete (pos, delLen)) m
 
   (* ======================================================================
    * EditorState
@@ -436,31 +508,39 @@ struct
           marks = emptyMarks}
       end
 
+  (* The part of the state that an edit cannot be inverted for. *)
+  fun save ({cursor = {pos}, marks = Marks ms, ...} : state) : saved =
+      {pos = pos, marks = ms}
+
+  (* An edit that changes nothing leaves the state (and so the redo branch)
+     alone; `insert`/`delete` still check its position and length. *)
   fun stateInsert (st : state, pos, text) =
       let
         val {buf = b, history = h, cursor = _, marks = m} = st
         val newBuf = insert (b, pos, text)
         val edit = InsertEdit {pos = pos, text = text}
-        val newHist = push (h, edit)
+        val newHist = pushEntry (h, {edit = edit, saved = SOME (save st)})
         val newMarks = adjustForInsert (m, pos, String.size text)
         val newCursor = {pos = pos + String.size text}
       in
+        if text = "" then st
+        else
         {buf = newBuf, history = newHist, cursor = newCursor, marks = newMarks}
       end
 
   fun stateDelete (st : state, pos, len) =
       let
         val {buf = b, history = h, cursor = _, marks = m} = st
-        val bufLen = length b
-        val effLen = Int.min (len, bufLen - pos)
-        val effLen = if effLen < 0 then 0 else effLen
+        val newBuf = delete (b, pos, len)
+        val effLen = Int.min (len, length b - pos)
         val removed = slice (b, pos, effLen)
-        val newBuf = delete (b, pos, effLen)
         val edit = DeleteEdit {pos = pos, len = effLen, text = removed}
-        val newHist = push (h, edit)
+        val newHist = pushEntry (h, {edit = edit, saved = SOME (save st)})
         val newMarks = adjustForDelete (m, pos, effLen)
         val newCursor = {pos = pos}
       in
+        if effLen = 0 then st
+        else
         {buf = newBuf, history = newHist, cursor = newCursor, marks = newMarks}
       end
 
@@ -478,6 +558,30 @@ struct
           InsertEdit {pos, text} => insert (b, pos, text)
         | DeleteEdit {pos, len, ...} => delete (b, pos, len)
 
+  (* Marks after undoing `edit`. A mark still where the edit put it goes back
+     to its saved offset; one set or moved since then (or an edit with no
+     saved state) is shifted by the inverse edit. *)
+  fun undoMarks (edit, saved : saved option, m) =
+      let
+        val (forward, backward) =
+            case edit of
+                InsertEdit {pos, text} =>
+                  (shiftInsert (pos, String.size text),
+                   shiftDelete (pos, String.size text))
+              | DeleteEdit {pos, text, ...} =>
+                  (shiftDelete (pos, String.size text),
+                   shiftInsert (pos, String.size text))
+        val old = case saved of SOME {marks, ...} => Marks marks
+                              | NONE => emptyMarks
+        fun restore (n, p) =
+            case getMark (old, n) of
+                SOME q => if forward q = p then q else backward p
+              | NONE => backward p
+        val Marks ms = m
+      in
+        Marks (List.map (fn (n, p) => (n, restore (n, p))) ms)
+      end
+
   fun stateUndo (st : state) =
       let
         val {buf = b, history = h, cursor = _, marks = m} = st
@@ -487,16 +591,13 @@ struct
            | SOME (edit, h') =>
                let
                  val newBuf = applyInverse (b, edit)
-                 val newMarks =
-                     case edit of
-                         InsertEdit {pos, text} =>
-                           adjustForDelete (m, pos, String.size text)
-                       | DeleteEdit {pos, text, ...} =>
-                           adjustForInsert (m, pos, String.size text)
+                 val saved = lastSaved h
+                 val newMarks = undoMarks (edit, saved, m)
                  val newCursor =
-                     case edit of
-                         InsertEdit {pos, ...} => {pos = pos}
-                       | DeleteEdit {pos, ...} => {pos = pos}
+                     case (saved, edit) of
+                         (SOME {pos, ...}, _) => {pos = pos}
+                       | (NONE, InsertEdit {pos, ...}) => {pos = pos}
+                       | (NONE, DeleteEdit {pos, ...}) => {pos = pos}
                in
                  {buf = newBuf, history = h', cursor = newCursor,
                   marks = newMarks}
@@ -524,7 +625,7 @@ struct
                            {pos = pos + String.size text}
                        | DeleteEdit {pos, ...} => {pos = pos}
                in
-                 {buf = newBuf, history = h', cursor = newCursor,
+                 {buf = newBuf, history = setLastSaved (h', save st), cursor = newCursor,
                   marks = newMarks}
                end)
       end

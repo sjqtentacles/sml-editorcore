@@ -32,7 +32,7 @@
    A cursor is `{pos}` -- a byte offset. Movement is *grapheme-aware*: it
    consults `Unicode.graphemes` to step by user-perceived characters, so a
    multi-byte or combining-mark sequence moves as one unit. `moveUp`/
-   `moveDown` track visual lines (delimited by `\n`); when the target line
+   `moveDown` track visual lines (delimited by `\n` or `\r\n`); when the target line
    is shorter than the cursor's column, the cursor clamps to the line end.
 
    Mark
@@ -92,11 +92,13 @@ sig
 
   (* Move by one grapheme cluster. `moveLeft`/`moveRight` consult
      `Unicode.graphemes` on the current line so multi-byte and combining
-     sequences step as a single unit. Clamps at 0 / buffer end. *)
+     sequences step as a single unit. A byte that is not part of valid UTF-8
+     counts as one grapheme. Clamps at 0 / buffer end. *)
   val moveLeft  : buf -> cursor -> cursor
   val moveRight : buf -> cursor -> cursor
 
-  (* Move to the start/end of the current visual line. *)
+  (* Move to the start/end of the current visual line. The end is before the
+     line's "\n" or "\r\n". *)
   val moveToLineStart : buf -> cursor -> cursor
   val moveToLineEnd   : buf -> cursor -> cursor
 
@@ -127,6 +129,9 @@ sig
   type state = {buf : buf, history : history, cursor : cursor, marks : marks}
 
   val newState : string -> state
+  (* An edit that changes nothing (empty text, or no bytes to delete) returns
+     the state unchanged. `stateDelete` raises `Buffer` on a negative length.
+     `stateUndo` restores the cursor and marks the edit moved. *)
   val stateInsert : state * int * string -> state
   val stateDelete : state * int * int -> state
   val stateUndo : state -> state
