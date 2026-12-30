@@ -184,6 +184,64 @@ struct
       val () = checkInt "moveToLineStart" (6, cursorPos clstart0)
       val clend0 = moveToLineEnd bm clstart
       val () = checkInt "moveToLineEnd" (13, cursorPos clend0)
+
+      val () = section "cursor (invalid UTF-8)"
+
+      fun right b p = cursorPos (moveRight b (cursorAt p))
+      fun left b p = cursorPos (moveLeft b (cursorAt p))
+      val badLead = fromString (utf8 [200])
+      val () = checkInt "right past a lone lead byte" (1, right badLead 0)
+      val () = checkInt "left past a lone lead byte" (0, left badLead 1)
+      (* an insert at offset 2 splits the two bytes of U+00E9 *)
+      val split = insert (bmb, 2, "x")
+      val () = checkIntList "right steps over each byte of a split U+00E9"
+                   ([1, 2, 3, 4, 5], List.map (right split) [0, 1, 2, 3, 4])
+      val () = checkIntList "left steps over each byte of a split U+00E9"
+                   ([4, 3, 2, 1, 0], List.map (left split) [5, 4, 3, 2, 1])
+      (* valid text around a bad byte still moves by grapheme:
+         e + U+0301, 0xFF, U+00E9 *)
+      val mixed = fromString (utf8 [101, 204, 129, 255, 195, 169])
+      val () = checkIntList "valid runs keep their graphemes"
+                   ([3, 4, 6], List.map (right mixed) [0, 3, 4])
+      val () = checkInt "moveDown past a bad byte" (4,
+                   cursorPos (moveDown (fromString (utf8 [255, 97, 10, 98, 99]))
+                                       (cursorAt 1)))
+      (* overlong, surrogate, out-of-range and truncated sequences: every
+         byte is its own cluster; the closest valid sequences are not split *)
+      fun stops bytes =
+          let val b = fromString (utf8 bytes)
+              fun go p = if p >= length b then [] else
+                           let val q = right b p in q :: go q end
+          in go 0 end
+      val () = checkIntList "overlong 2-byte" ([1, 2], stops [193, 191])
+      val () = checkIntList "smallest 2-byte" ([2], stops [194, 128])
+      val () = checkIntList "overlong 3-byte" ([1, 2, 3], stops [224, 159, 191])
+      val () = checkIntList "smallest 3-byte" ([3], stops [224, 160, 128])
+      val () = checkIntList "surrogate" ([1, 2, 3], stops [237, 160, 128])
+      val () = checkIntList "last before the surrogates" ([3], stops [237, 159, 191])
+      val () = checkIntList "overlong 4-byte" ([1, 2, 3, 4], stops [240, 143, 191, 191])
+      val () = checkIntList "smallest 4-byte" ([4], stops [240, 144, 128, 128])
+      val () = checkIntList "U+10FFFF" ([4], stops [244, 143, 191, 191])
+      val () = checkIntList "above U+10FFFF" ([1, 2, 3, 4], stops [244, 144, 128, 128])
+      val () = checkIntList "truncated 4-byte" ([1, 2, 3], stops [240, 159, 152])
+
+      val () = section "cursor (CRLF lines)"
+
+      (* "ab" CRLF "cdef" CRLF CRLF "gh": lines start at 0, 4, 10, 12 *)
+      val crlf = fromString "ab\r\ncdef\r\n\r\ngh"
+      fun at f p = cursorPos (f crlf (cursorAt p))
+      val () = checkIntList "moveToLineEnd stops before CR LF"
+                   ([2, 8, 10, 14], List.map (at moveToLineEnd) [0, 4, 10, 12])
+      val () = checkInt "moveToLineEnd from between CR and LF" (2, at moveToLineEnd 3)
+      val () = checkIntList "moveToLineStart"
+                   ([0, 4, 10, 12], List.map (at moveToLineStart) [2, 8, 10, 14])
+      val () = checkInt "moveUp clamps before CR LF" (2, at moveUp 8)
+      val () = checkInt "moveDown clamps before CR LF" (10, at moveDown 8)
+      val () = checkInt "moveDown from the line end keeps the column" (6, at moveDown 2)
+      val () = checkInt "moveDown leaves an empty CRLF line" (12, at moveDown 10)
+      val () = checkInt "moveUp onto an empty CRLF line" (10, at moveUp 13)
+      val () = checkInt "a CR without LF is line content" (3,
+                   cursorPos (moveToLineEnd (fromString "ab\r") (cursorAt 0)))
     in
       ()
     end
@@ -302,6 +360,56 @@ struct
                    ("aXYbcdef", stateText sm4)
       val () = checkInt "stateRedo re-shifts mark"
                    (5, valOf (getMark (#marks sm4, "m")))
+
+      val () = section "editor state undo restores marks and cursor"
+
+      fun withMarks (s : state, ms, pos) =
+          {buf = #buf s, history = #history s, cursor = cursorAt pos,
+           marks = List.foldl (fn ((n, p), m) => setMark (m, n, p))
+                              (#marks s) ms} : state
+      fun mark (s : state, n) = valOf (getMark (#marks s, n))
+      fun curs s = cursorPos (stateCursor s)
+      val sd0 = withMarks (newState "abcdef", [("k", 1), ("m", 3), ("z", 6)], 6)
+      val sd1 = stateDelete (sd0, 1, 4)
+      val () = checkIntList "delete pins and shifts marks"
+                   ([1, 1, 2], List.map (fn n => mark (sd1, n)) ["k", "m", "z"])
+      val sd2 = stateUndo sd1
+      val () = checkIntList "undo of a delete restores every mark"
+                   ([1, 3, 6], List.map (fn n => mark (sd2, n)) ["k", "m", "z"])
+      val () = checkInt "undo of a delete restores the cursor" (6, curs sd2)
+      val sd3 = stateRedo sd2
+      val () = checkIntList "redo of the delete pins them again"
+                   ([1, 1, 2], List.map (fn n => mark (sd3, n)) ["k", "m", "z"])
+      val () = checkInt "redo of the delete moves the cursor" (1, curs sd3)
+      val () = checkIntList "a second undo restores them again"
+                   ([1, 3, 6], List.map (fn n => mark (stateUndo sd3, n)) ["k", "m", "z"])
+      val () = checkInt "undo of an insert restores the cursor"
+                   (6, curs (stateUndo (stateInsert (sd0, 2, "XY"))))
+      val sd4 = stateUndo (stateUndo (stateDelete (stateDelete (sd0, 2, 2), 0, 3)))
+      val () = checkIntList "two undos restore every mark"
+                   ([1, 3, 6], List.map (fn n => mark (sd4, n)) ["k", "m", "z"])
+      (* a mark set after the edit is shifted, not lost *)
+      val sd5 = stateUndo (withMarks (sd1, [("new", 2), ("m", 0)], 0))
+      val () = checkInt "mark set after the edit shifts on undo" (6, mark (sd5, "new"))
+      val () = checkInt "mark moved after the edit is kept on undo" (0, mark (sd5, "m"))
+
+      val () = section "editor state edits that change nothing"
+
+      val sn0 = stateUndo (stateInsert (newState "ab", 0, "x"))
+      val () = checkString "empty insert keeps the redo branch"
+                   ("xab", stateText (stateRedo (stateInsert (sn0, 0, ""))))
+      val () = checkString "zero-length delete keeps the redo branch"
+                   ("xab", stateText (stateRedo (stateDelete (sn0, 0, 0))))
+      val () = checkString "delete at the end keeps the redo branch"
+                   ("xab", stateText (stateRedo (stateDelete (sn0, 2, 5))))
+      val () = checkString "empty insert adds no undo step"
+                   ("ab", stateText (stateUndo
+                            (stateInsert (stateInsert (newState "ab", 0, "x"), 1, ""))))
+      fun raisesBuffer f = (ignore (f ()); false) handle Buffer _ => true
+      val () = checkBool "negative delete length raises Buffer"
+                   (true, raisesBuffer (fn () => stateDelete (sn0, 0, ~1)))
+      val () = checkBool "empty insert out of range raises Buffer"
+                   (true, raisesBuffer (fn () => stateInsert (sn0, 9, "")))
     in
       ()
     end
